@@ -44,7 +44,7 @@ on:
       changelog-version:
         description: Version of @xtr-dev/changelog to run.
         type: string
-        default: '0.0.27'
+        default: '0.0.29'
 
 permissions:
   contents: write
