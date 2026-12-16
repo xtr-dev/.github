@@ -8,6 +8,7 @@ Reusable GitHub Actions workflows for the xtr-dev npm packages. (The organizatio
 | `.github/workflows/pr-title.yml` | Fails PRs whose title is not a conventional commit (the squash-merge subject feeds the changelog). |
 | `.github/workflows/claude-review.yml` | Claude code review on every non-draft PR. |
 | `.github/workflows/claude.yml` | `@claude` on issues and PRs, only for the logins in `allowed-actors`. |
+| `.github/workflows/plugin-upgrade-test.yml` | Upgrade test: a database that a published version of the plugin filled is upgraded with the build of the checkout, on SQLite, Postgres and MongoDB. See [upgrade-test/README.md](upgrade-test/README.md). |
 
 ## Adopting in a package repo
 
@@ -18,6 +19,20 @@ Copy `callers/release.yml`, `callers/pr.yml` and `callers/claude.yml` into the r
 3. Make sure the repo has a `CLAUDE_CODE_OAUTH_TOKEN` secret.
 
 Callers pin `@v1`, a moving tag on the latest v1.x of these workflows. Breaking changes get a new major tag.
+
+## Upgrade test
+
+Every plugin runs the same upgrade test: install the last published version in a host application, seed data, install the build, upgrade the database and check the data. It runs with migrations and with the schema push of development on SQLite and Postgres, and on a MongoDB replica set. Everything is done a second time, which must find nothing left to do.
+
+The runner is `upgrade-test/runner.mjs` in this repository. A plugin supplies a folder `upgrade-test/` with a config file, a host config, a seed and assertions, and optionally its upgrade steps. [upgrade-test/README.md](upgrade-test/README.md) describes them.
+
+To adopt it in a plugin:
+
+1. Write `upgrade-test/config.json`, `host-config.mjs`, `seed.mjs` and `assert.mjs`.
+2. Copy `callers/upgrade-test/run.mjs` to `upgrade-test/run.mjs` and add the script `"test:upgrade": "pnpm build && node upgrade-test/run.mjs"`.
+3. Copy `callers/upgrade-test.yml` into `.github/workflows/`.
+
+The workflow needs no secrets and only reads the repository. `upgrade-test/fixture` is a small plugin that this repository tests the runner and the workflow with.
 
 ## Releasing
 

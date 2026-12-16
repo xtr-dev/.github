@@ -1,0 +1,13 @@
+{
+  "name": "@xtr-dev/upgrade-test-fixture",
+  "version": "1.0.0",
+  "description": "The old version of the fixture plugin that the upgrade test runner is tested with. Not published.",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": "./index.js",
+  "files": ["index.js"],
+  "peerDependencies": {
+    "payload": "^3.37.0"
+  }
+}

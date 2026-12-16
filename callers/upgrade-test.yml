@@ -1,0 +1,22 @@
+# The upgrade test: a database that the last published version filled is upgraded with the
+# build of this checkout, on every database adapter listed in upgrade-test/config.json.
+# What the plugin supplies is described in upgrade-test/README.md of xtr-dev/.github.
+name: Upgrade test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A new push supersedes the run still going for the previous commit.
+concurrency:
+  group: upgrade-test-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  upgrade:
+    uses: xtr-dev/.github/.github/workflows/plugin-upgrade-test.yml@v1
+    permissions:
+      contents: read
