@@ -1,0 +1,191 @@
+# Upgrade test for the xtr-dev Payload plugins.
+#
+# Called from a plugin's own `.github/workflows/upgrade-test.yml`. For every database
+# adapter the plugin lists in `upgrade-test/config.json`, and for every mode that adapter
+# has, one job:
+#   1. installs a host application with a published version of the plugin,
+#   2. creates the schema and runs the plugin's seed with that version,
+#   3. replaces the plugin with the build of the checkout and upgrades the database
+#      (`payload migrate:create` and `payload migrate`, or a schema push, or on MongoDB a
+#      start), runs the plugin's upgrade steps and its assertions,
+#   4. does step 3 again, which must find nothing left to do.
+#
+# The runner that does this is upgrade-test/runner.mjs in this repository;
+# upgrade-test/README.md says what a plugin supplies. A failed job names the phase that
+# failed in its summary.
+#
+# Needs no secrets and no permission beyond reading the repository.
+name: Plugin upgrade test
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Folder of the plugin (the one with package.json and upgrade-test/), relative to the repository.
+        type: string
+        default: '.'
+      node-version:
+        type: string
+        default: '22'
+      pnpm-version:
+        description: Version of pnpm. Empty to use the `packageManager` field of the plugin's package.json.
+        type: string
+        default: ''
+      payload-version:
+        description: Version of Payload for the host application. Empty to use the one the plugin's lockfile installs.
+        type: string
+        default: ''
+      install:
+        description: Command that installs the plugin's dependencies. Empty to skip.
+        type: string
+        default: pnpm install --frozen-lockfile
+      build:
+        description: Command that builds the plugin, so that `pnpm pack` packs what a release would. Empty to skip.
+        type: string
+        default: pnpm build
+      runner-ref:
+        description: Tag, branch or commit of xtr-dev/.github to take the runner from.
+        type: string
+        default: v1
+
+permissions: {}
+
+jobs:
+  # Reads which adapters the plugin lists, so that the jobs below are the plugin's choice
+  # and not a list in its workflow file that can fall behind.
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check out the runner
+        uses: actions/checkout@v7
+        with:
+          repository: xtr-dev/.github
+          ref: ${{ inputs.runner-ref }}
+          path: .upgrade-test-runner
+          sparse-checkout: upgrade-test/runner.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Read upgrade-test/config.json
+        id: matrix
+        env:
+          PLUGIN: ${{ inputs.working-directory }}
+        run: echo "matrix=$(node .upgrade-test-runner/upgrade-test/runner.mjs matrix --plugin "$PLUGIN")" >> "$GITHUB_OUTPUT"
+
+  upgrade:
+    name: ${{ matrix.adapter }}, ${{ matrix.mode }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    services:
+      postgres:
+        # An empty image name means no service: only the Postgres jobs start one.
+        image: ${{ matrix.adapter == 'postgres' && 'postgres:16' || '' }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        # Holds the steps back until the server accepts connections.
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check out the runner
+        uses: actions/checkout@v7
+        with:
+          repository: xtr-dev/.github
+          ref: ${{ inputs.runner-ref }}
+          path: .upgrade-test-runner
+          sparse-checkout: upgrade-test/runner.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: ${{ inputs.pnpm-version }}
+          package_json_file: ${{ inputs.working-directory }}/package.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      # The host application is installed from the pnpm store, so the store is what is
+      # worth keeping between runs. The key changes with the plugin's lockfile; a run after
+      # that starts from the newest store of the same adapter.
+      - name: Find the pnpm store
+        id: store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the pnpm store
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.store.outputs.path }}
+          key: upgrade-test-pnpm-${{ runner.os }}-${{ matrix.adapter }}-${{ inputs.payload-version }}-${{ hashFiles(format('{0}/pnpm-lock.yaml', inputs.working-directory)) }}
+          restore-keys: |
+            upgrade-test-pnpm-${{ runner.os }}-${{ matrix.adapter }}-${{ inputs.payload-version }}-
+
+      - name: Install the plugin's dependencies
+        if: inputs.install != ''
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          INSTALL: ${{ inputs.install }}
+        run: bash -euo pipefail -c "$INSTALL"
+
+      - name: Build the plugin
+        if: inputs.build != ''
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          BUILD: ${{ inputs.build }}
+        run: bash -euo pipefail -c "$BUILD"
+
+      # Not a service container: the server has to be started with --replSet, which a
+      # service's options cannot pass to the image's command. A replica set is what makes
+      # Payload's MongoDB adapter use transactions. The member is registered as
+      # 127.0.0.1:27017, the address the test reaches it at, because the driver connects
+      # to the members the set reports.
+      - name: Start a MongoDB replica set
+        if: matrix.adapter == 'mongodb'
+        run: |
+          docker run -d --name mongodb -p 127.0.0.1:27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          for attempt in $(seq 1 60); do
+            if docker exec mongodb mongosh --quiet --eval '
+              try { rs.status() } catch (error) { rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "127.0.0.1:27017" }] }) }
+              if (!db.hello().isWritablePrimary) { quit(1) }
+            ' > /dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "MongoDB did not become the primary of its replica set" >&2
+          docker logs mongodb | tail -n 50 >&2
+          exit 1
+
+      - name: Upgrade test (${{ matrix.adapter }}, ${{ matrix.mode }})
+        env:
+          PLUGIN: ${{ inputs.working-directory }}
+          ADAPTER: ${{ matrix.adapter }}
+          MODE: ${{ matrix.mode }}
+          PAYLOAD_VERSION: ${{ inputs.payload-version }}
+          # Only used to reach the server: the test creates a database of its own on it
+          # and drops it afterwards. SQLite uses a file and reads no connection string.
+          DATABASE_URI: ${{ matrix.adapter == 'postgres' && 'postgres://postgres:postgres@127.0.0.1:5432/postgres' || matrix.adapter == 'mongodb' && 'mongodb://127.0.0.1:27017/?replicaSet=rs0' || '' }}
+        run: node .upgrade-test-runner/upgrade-test/runner.mjs --plugin "$PLUGIN" --adapter "$ADAPTER" --mode "$MODE"

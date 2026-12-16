@@ -1,0 +1,70 @@
+# Tests the upgrade test itself: the runner in upgrade-test/ and the reusable workflow
+# plugin-upgrade-test.yml, against the fixture plugin in upgrade-test/fixture. The plugins
+# rely on both, and nothing else in this repository runs them.
+name: Upgrade test self-test
+
+on:
+  pull_request:
+    paths:
+      - upgrade-test/**
+      - .github/workflows/plugin-upgrade-test.yml
+      - .github/workflows/upgrade-test-self-test.yml
+  push:
+    branches: [main]
+    paths:
+      - upgrade-test/**
+      - .github/workflows/plugin-upgrade-test.yml
+      - .github/workflows/upgrade-test-self-test.yml
+
+# A new push supersedes the run still going for the previous commit.
+concurrency:
+  group: upgrade-test-self-test-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  unit:
+    name: Runner unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: node --test upgrade-test/runner.test.mjs
+
+  # The reusable workflow as a plugin calls it, on the fixture plugin: every adapter and
+  # mode, with the runner of the commit under test and not the released one.
+  fixture:
+    name: Fixture
+    uses: ./.github/workflows/plugin-upgrade-test.yml
+    permissions:
+      contents: read
+    with:
+      working-directory: upgrade-test/fixture/plugin
+      # The fixture has no dependencies of its own and nothing to build.
+      install: ''
+      build: ''
+      runner-ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+  # What the runner has to say when an upgrade does not work, and when there is nothing to
+  # upgrade from.
+  outcomes:
+    name: Failure and skip messages
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: upgrade-test/fixture/plugin/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: node upgrade-test/self-test-outcomes.mjs
