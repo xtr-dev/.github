@@ -152,6 +152,8 @@ With `DATABASE_URI`, the run creates a database of its own on that server and dr
 
 The Payload version of the host is the one installed in the checkout, so run `pnpm install` first.
 
+The host application is installed without install scripts (`pnpm install --ignore-scripts`). A package that only works after its install script ran, such as `sharp`, cannot be used in the scripts of the test.
+
 ### In CI
 
 Copy `callers/upgrade-test.yml` into the plugin's `.github/workflows/`. It calls `plugin-upgrade-test.yml`, which reads `config.json` and starts one job per adapter and mode, with a Postgres service or a MongoDB replica set where needed. A failed job names the phase in its summary.

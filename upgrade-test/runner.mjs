@@ -602,7 +602,9 @@ const upgradeFrom = async ({ adapter, buildTarball, config, from, hostDirectory,
       JSON.stringify({ name: 'upgrade-test-host', private: true, type: 'module', dependencies: { ...dependencies, [packageName]: `file:${tarball}` } }, null, 2),
     )
     // No lockfile is kept, which pnpm refuses on CI unless told otherwise. `--ignore-workspace`
-    // keeps a workspace file further up the folder tree out of it.
+    // keeps a workspace file further up the folder tree out of it. Install scripts are not
+    // run: nothing a plugin does in a database needs one, and newer pnpm versions stop an
+    // install to ask about them.
     await mustRun('pnpm install in the host application', 'pnpm', ['install', '--no-frozen-lockfile', '--ignore-workspace', '--ignore-scripts'], { cwd: hostDirectory, quiet: true })
     return readJson(path.join(hostDirectory, 'node_modules', ...packageName.split('/'), 'package.json')).version
   }
@@ -942,6 +944,7 @@ const main = async () => {
     let count = 0
     for (const from of fromEntries) {
       setPhase('prepare')
+      current = { from, mode: null }
       const resolved = await resolveFrom({ from, packageName: pluginPackage.name, pluginDirectory })
       if (!resolved) {
         const reason = `${pluginPackage.name} has no published version to upgrade from (first release)`
@@ -972,7 +975,7 @@ const main = async () => {
     log(`\n${title}: ${outcomes.map(({ from, mode, outcome }) => `${describeFrom(from)} ${mode} ${outcome}`).join('; ')}`)
     return 0
   } catch (error) {
-    const where = current ? `from ${describeFrom(current.from)}, ${current.mode} mode` : 'before the first upgrade'
+    const where = current ? `from ${describeFrom(current.from)}${current.mode ? `, ${current.mode} mode` : ''}` : 'before the first upgrade'
     const output = (error.output ?? '').trim()
     const tail = output.split('\n').slice(-60).join('\n')
     process.stderr.write(
