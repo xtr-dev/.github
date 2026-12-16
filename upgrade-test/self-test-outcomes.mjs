@@ -4,7 +4,7 @@
 // `node upgrade-test/self-test-outcomes.mjs` (needs pnpm and the npm registry).
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -13,17 +13,27 @@ const directory = path.dirname(fileURLToPath(import.meta.url))
 const runner = path.join(directory, 'runner.mjs')
 const fixture = path.join(directory, 'fixture', 'plugin')
 
-/** Runs the runner on SQLite and returns its exit code and everything it printed. */
+const scratch = mkdtempSync(path.join(os.tmpdir(), 'upgrade-test-outcomes-'))
+const summaryFile = path.join(scratch, 'summary.md')
+
+/**
+ * Runs the runner on SQLite and returns its exit code, everything it printed and the job
+ * summary it wrote. The summary goes to a file of this script, and the run is told that it
+ * is not on GitHub Actions: the failures here are expected and must not show up as the
+ * summary and the error annotations of a job that passed.
+ */
 const run = ({ breakAt, mode, plugin = fixture }) => {
+  rmSync(summaryFile, { force: true })
   const { status, stderr, stdout } = spawnSync(process.execPath, [runner, '--plugin', plugin, '--adapter', 'sqlite', '--mode', mode], {
     encoding: 'utf8',
-    env: { ...process.env, FIXTURE_BREAK: breakAt ?? '' },
+    env: { ...process.env, FIXTURE_BREAK: breakAt ?? '', GITHUB_ACTIONS: '', GITHUB_STEP_SUMMARY: summaryFile },
   })
-  return { output: `${stdout}\n${stderr}`, status }
+  return { output: `${stdout}\n${stderr}`, status, summary: existsSync(summaryFile) ? readFileSync(summaryFile, 'utf8') : '' }
 }
 
 const expectFailure = ({ breakAt, mode, phase, reason }) => {
-  const { output, status } = run({ breakAt, mode })
+  const { output, status, summary } = run({ breakAt, mode })
+  assert.ok(summary.includes(`failed in phase \`${phase}\``), `FIXTURE_BREAK=${breakAt} in ${mode} mode: the job summary does not name the phase ${phase}:\n${summary}`)
   assert.equal(status, 1, `FIXTURE_BREAK=${breakAt} in ${mode} mode did not fail:\n${output}`)
   assert.ok(output.includes(`UPGRADE TEST FAILED in phase "${phase}"`), `FIXTURE_BREAK=${breakAt} in ${mode} mode did not name the phase ${phase}:\n${output}`)
   assert.match(output, reason, `FIXTURE_BREAK=${breakAt} in ${mode} mode did not give the reason:\n${output}`)
@@ -43,8 +53,9 @@ expectFailure({ breakAt: 'schema', mode: 'push', phase: 'upgrade-schema', reason
 
 // A seed that says the old version cannot be upgraded from.
 {
-  const { output, status } = run({ breakAt: 'skip', mode: 'migrations' })
+  const { output, status, summary } = run({ breakAt: 'skip', mode: 'migrations' })
   assert.equal(status, 0, `a seed that skips made the run fail:\n${output}`)
+  assert.match(summary, /\| file:\.\.\/v1 \| migrations \| skipped: the self-test asked the seed to skip \|/)
   assert.match(output, /SKIPPED: the self-test asked the seed to skip/)
   console.log('ok: a seed that calls skip() ends the run as skipped')
 }
@@ -52,7 +63,7 @@ expectFailure({ breakAt: 'schema', mode: 'push', phase: 'upgrade-schema', reason
 // A plugin without a published version: the fixture's package is not on npm, so "latest"
 // has nothing to resolve to.
 {
-  const copy = mkdtempSync(path.join(os.tmpdir(), 'upgrade-test-first-release-'))
+  const copy = path.join(scratch, 'first-release')
   try {
     cpSync(fixture, path.join(copy, 'plugin'), { recursive: true })
     writeFileSync(path.join(copy, 'plugin', 'upgrade-test', 'config.json'), JSON.stringify({ adapters: ['sqlite'], from: ['latest'] }))
@@ -61,6 +72,6 @@ expectFailure({ breakAt: 'schema', mode: 'push', phase: 'upgrade-schema', reason
     assert.match(output, /SKIPPED: @xtr-dev\/upgrade-test-fixture has no published version to upgrade from \(first release\)/)
     console.log('ok: a plugin without a published version is skipped')
   } finally {
-    rmSync(copy, { force: true, recursive: true })
+    rmSync(scratch, { force: true, recursive: true })
   }
 }

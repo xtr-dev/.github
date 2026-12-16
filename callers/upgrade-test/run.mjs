@@ -37,6 +37,11 @@ const downloadedRunner = async () => {
   return file
 }
 
-const runner = process.env.UPGRADE_TEST_RUNNER ? path.resolve(process.env.UPGRADE_TEST_RUNNER) : await downloadedRunner()
+const runner = process.env.UPGRADE_TEST_RUNNER
+  ? path.resolve(process.env.UPGRADE_TEST_RUNNER)
+  : await downloadedRunner().catch((error) => {
+      console.error(error.message)
+      process.exit(1)
+    })
 const { status } = spawnSync(process.execPath, [runner, '--plugin', pluginDirectory, ...process.argv.slice(2)], { stdio: 'inherit' })
 process.exit(status ?? 1)
