@@ -34,6 +34,10 @@ To adopt it in a plugin:
 
 The workflow needs no secrets and only reads the repository. `upgrade-test/fixture` is a small plugin that this repository tests the runner and the workflow with.
 
+## Documentation style
+
+[DOCS-STYLE.md](DOCS-STYLE.md) is the writing rule for the README, the manual pages in `docs/` and the code comments of every xtr-dev plugin. It ends with a checklist to run before merging a documentation change and before every release.
+
 ## Releasing
 
 Actions → Release → Run workflow. Optional inputs: `dry-run` (preview only), `release-as` (force a version), `preid` (pre-release, published under the `next` dist-tag).
