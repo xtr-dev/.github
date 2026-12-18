@@ -5,7 +5,8 @@
 #   1. installs, runs the package's checks and builds,
 #   2. lets @xtr-dev/changelog derive the next version from the conventional
 #      commits since the last tag, write CHANGELOG.md / package.json, and create
-#      the release commit + tag LOCALLY,
+#      the release commit + tag LOCALLY; a "## Unreleased" heading in UPGRADING.md
+#      is renamed to the new version in that same commit,
 #   3. publishes to npm with OIDC trusted publishing (no NPM_TOKEN) and provenance,
 #   4. only then pushes the release commit and tag, and creates a GitHub Release.
 #
@@ -116,6 +117,96 @@ jobs:
               ? `### ${process.env.DRY_RUN === "true" ? "Would release" : "Releasing"} v${r.version} (from v${r.previousVersion})\n`
               : `### Nothing to release\nNo releasable conventional commits since v${r.previousVersion}. Use \`release-as\` to force a version.\n`)
           '
+
+      # Upgrade notes written before the release sit under "## Unreleased" in
+      # UPGRADING.md. Rename that heading to the released version inside the release
+      # commit, so the notes ship under their version number. The script is embedded
+      # because this job runs in the caller's checkout; release/rename-unreleased.mjs
+      # in xtr-dev/.github is the tested copy and CI checks both are identical.
+      - name: Name the Unreleased upgrade notes
+        if: steps.release.outputs.released == 'true'
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+          VERSION: ${{ steps.release.outputs.version }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SCRIPT="$RUNNER_TEMP/rename-unreleased.mjs"
+          cat > "$SCRIPT" <<'RENAME_UNRELEASED_EOF'
+          #!/usr/bin/env node
+          // Renames the first section-level "Unreleased" heading in an UPGRADING.md to the
+          // version being released, so upgrade notes ship under their version number.
+          //
+          // Usage: node rename-unreleased.mjs <file> <version> [--dry-run]
+          //
+          // The new heading copies the style of the file's released sections: "## To X.Y.Z"
+          // when an existing level-2 heading reads "To <version>", otherwise "## X.Y.Z".
+          // A missing file or a file without an "Unreleased" heading is left untouched.
+          // Headings inside fenced code blocks are ignored. Prints what it changed (or,
+          // with --dry-run, what it would change) and exits 0 in every non-error case.
+          import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+
+          // Matches "## Unreleased", "## [Unreleased]" and "## To Unreleased". A heading with
+          // more text after the word, such as "## Unreleased (next minor)", is not renamed.
+          const UNRELEASED = /^##[ \t]+(?:To[ \t]+)?\[?Unreleased\]?[ \t]*$/i
+          const TO_STYLE = /^##[ \t]+To[ \t]+v?\d+\.\d+/
+          const FENCE = /^[ \t]{0,3}(```|~~~)/
+
+          export function renameUnreleased(text, version) {
+            const lines = text.split('\n')
+            let inFence = false
+            let target = -1
+            let toStyle = false
+            for (let i = 0; i < lines.length; i++) {
+              const line = lines[i].replace(/\r$/, '')
+              if (FENCE.test(line)) inFence = !inFence
+              if (inFence) continue
+              if (target === -1 && UNRELEASED.test(line)) target = i
+              else if (TO_STYLE.test(line)) toStyle = true
+            }
+            if (target === -1) return null
+            const cr = lines[target].endsWith('\r') ? '\r' : ''
+            const before = lines[target].replace(/\r$/, '')
+            const after = `## ${toStyle ? 'To ' : ''}${version}`
+            lines[target] = after + cr
+            return { text: lines.join('\n'), line: target + 1, before, after }
+          }
+
+          const isMain = import.meta.url === `file://${process.argv[1]}`
+          if (isMain) {
+            const [file, version, ...rest] = process.argv.slice(2)
+            const dryRun = rest.includes('--dry-run')
+            if (!file || !version) {
+              console.error('usage: rename-unreleased.mjs <file> <version> [--dry-run]')
+              process.exit(2)
+            }
+            if (!existsSync(file)) {
+              console.log(`${file}: not found, nothing to rename`)
+              process.exit(0)
+            }
+            const result = renameUnreleased(readFileSync(file, 'utf8'), version)
+            if (!result) {
+              console.log(`${file}: no "Unreleased" heading, nothing to rename`)
+              process.exit(0)
+            }
+            const verb = dryRun ? 'would rename' : 'renamed'
+            console.log(`${file}:${result.line}: ${verb} "${result.before}" to "${result.after}"`)
+            if (!dryRun) writeFileSync(file, result.text)
+          }
+          RENAME_UNRELEASED_EOF
+          if [ "$DRY_RUN" = "true" ]; then
+            node "$SCRIPT" UPGRADING.md "$VERSION" --dry-run | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          node "$SCRIPT" UPGRADING.md "$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -f UPGRADING.md ] && ! git diff --quiet -- UPGRADING.md; then
+            # Fold the rename into the release commit and move the (local, unpushed)
+            # annotated tag onto the amended commit, keeping its message.
+            message=$(git for-each-ref "refs/tags/$TAG" --format='%(contents)')
+            git add UPGRADING.md
+            git commit --amend --no-edit
+            git tag -f -a "$TAG" -m "$message"
+          fi
 
       # Build after the version bump so anything that embeds the version sees the new one.
       - name: Build and pack
