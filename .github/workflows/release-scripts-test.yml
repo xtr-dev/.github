@@ -1,0 +1,32 @@
+# Tests the scripts in release/ that plugin-release.yml embeds, and checks the
+# workflow's embedded copy matches the tested file.
+name: Release scripts test
+
+on:
+  pull_request:
+    paths:
+      - release/**
+      - .github/workflows/plugin-release.yml
+      - .github/workflows/release-scripts-test.yml
+  push:
+    branches: [main]
+    paths:
+      - release/**
+      - .github/workflows/plugin-release.yml
+      - .github/workflows/release-scripts-test.yml
+
+permissions: {}
+
+jobs:
+  test:
+    name: Release script tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: node --test release/*.test.mjs
