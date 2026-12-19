@@ -1,4 +1,5 @@
 {
   "adapters": ["sqlite", "postgres", "mongodb"],
-  "from": ["file:../v1"]
+  "from": ["file:../v1"],
+  "promptAnswers": [{ "name": "enum_notes_note_priority", "renamedFrom": "enum_notes_priority" }]
 }

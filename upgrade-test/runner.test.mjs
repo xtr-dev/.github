@@ -6,15 +6,19 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import {
+  chooseAnswer,
   createdTables,
   describeFrom,
   foundNoSchemaChanges,
   hostDependenciesOf,
+  lastRenameQuestion,
   matrixOf,
   normalizeConfig,
+  normalizePromptAnswers,
   normalizeStepResults,
   parseArguments,
   ranAMigration,
+  stripAnsi,
   upgradeMigrationProblems,
   upOf,
   withDatabaseName,
@@ -41,6 +45,7 @@ test('the defaults of a config are SQLite and the latest published version', () 
     forbidTableRebuild: false,
     from: [{ scenario: null, version: 'latest' }],
     hostDependencies: {},
+    promptAnswers: [],
   })
 })
 
@@ -162,4 +167,63 @@ test('the host gets Payload, the adapter, the required @payloadcms peers and the
   })
   const withServer = hostDependenciesOf({ adapter: 'mongodb', config: normalizeConfig({}), payloadVersion: '3.96.0', pluginPackage: {}, withMemoryServer: true })
   assert.deepEqual(Object.keys(withServer).sort(), ['@payloadcms/db-mongodb', 'mongodb-memory-server', 'payload'])
+})
+
+// What Drizzle prints for a rename question, without colours, after the selection moved once.
+const enumQuestion = `[12:00:00] INFO: Starting migration: generating UP statements...
+
+Is enum_notes_note_priority enum created or renamed from another enum?
+❯ + enum_notes_note_priority                     create enum
+  ~ enum_notes_priority › enum_notes_note_priority rename enum
+Is enum_notes_note_priority enum created or renamed from another enum?
+  + enum_notes_note_priority                     create enum
+❯ ~ enum_notes_priority › enum_notes_note_priority rename enum`
+
+test('a rename question of Drizzle is read with its choices', () => {
+  assert.deepEqual(lastRenameQuestion(enumQuestion), {
+    choices: [{ created: true, name: 'enum_notes_note_priority' }, { from: 'enum_notes_priority', to: 'enum_notes_note_priority' }],
+    entityType: 'enum',
+    key: 'enum  enum_notes_note_priority',
+    name: 'enum_notes_note_priority',
+    table: null,
+  })
+  assert.equal(lastRenameQuestion('No schema changes detected'), null)
+})
+
+test('a column question names its table', () => {
+  const question = lastRenameQuestion(`Is note_title column in notes table created or renamed from another column?
+❯ + note_title         create column
+  ~ title › note_title rename column[12:00:01] INFO: more output`)
+  assert.equal(question.table, 'notes')
+  assert.equal(question.entityType, 'column')
+  assert.deepEqual(question.choices[1], { from: 'title', to: 'note_title' })
+})
+
+test('colours and cursor movement are removed from the output', () => {
+  assert.equal(stripAnsi('\x1b[2K\x1b[1G\x1b[1m\x1b[34menum_a\x1b[39m\x1b[22m'), 'enum_a')
+})
+
+test('an answer selects its choice, and also answers the reverse question of the down migration', () => {
+  const answers = normalizePromptAnswers([{ name: 'enum_notes_note_priority', renamedFrom: 'enum_notes_priority' }])
+  assert.deepEqual(chooseAnswer(lastRenameQuestion(enumQuestion), answers), { index: 1 })
+  const reverse = lastRenameQuestion(`Is enum_notes_priority enum created or renamed from another enum?
+❯ + enum_notes_priority                          create enum
+  ~ enum_notes_note_priority › enum_notes_priority rename enum`)
+  assert.deepEqual(chooseAnswer(reverse, answers), { index: 1 })
+  assert.deepEqual(chooseAnswer(lastRenameQuestion(enumQuestion), normalizePromptAnswers([{ created: true, name: 'enum_notes_note_priority' }])), { index: 0 })
+})
+
+test('a question without an answer, or with an answer that is not a choice, is an error that says what to add', () => {
+  const question = lastRenameQuestion(enumQuestion)
+  assert.match(chooseAnswer(question, []).error, /"promptAnswers" in upgrade-test\/config.json, for example \{"name": "enum_notes_note_priority", "renamedFrom": "<old name>"\}/)
+  assert.match(chooseAnswer(question, []).error, /choices are: create enum_notes_note_priority; rename enum_notes_priority › enum_notes_note_priority/)
+  assert.match(chooseAnswer(question, normalizePromptAnswers([{ name: 'enum_notes_note_priority', renamedFrom: 'enum_other' }])).error, /None of them is the answer/)
+})
+
+test('promptAnswers are checked', () => {
+  assert.deepEqual(normalizeConfig({}).promptAnswers, [])
+  assert.throws(() => normalizePromptAnswers({}), /must be a list/)
+  assert.throws(() => normalizePromptAnswers([{ name: 'a' }]), /either "renamedFrom" or "created": true/)
+  assert.throws(() => normalizePromptAnswers([{ created: true, name: 'a', renamedFrom: 'b' }]), /either/)
+  assert.deepEqual(normalizePromptAnswers([{ name: 'a', renamedFrom: 'b', table: 't' }]), [{ created: false, name: 'a', renamedFrom: 'b', table: 't' }])
 })

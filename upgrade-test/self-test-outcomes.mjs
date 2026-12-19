@@ -17,22 +17,22 @@ const scratch = mkdtempSync(path.join(os.tmpdir(), 'upgrade-test-outcomes-'))
 const summaryFile = path.join(scratch, 'summary.md')
 
 /**
- * Runs the runner on SQLite and returns its exit code, everything it printed and the job
+ * Runs the runner (on SQLite unless `adapter` says otherwise) and returns its exit code, everything it printed and the job
  * summary it wrote. The summary goes to a file of this script, and the run is told that it
  * is not on GitHub Actions: the failures here are expected and must not show up as the
  * summary and the error annotations of a job that passed.
  */
-const run = ({ breakAt, mode, plugin = fixture }) => {
+const run = ({ adapter = 'sqlite', breakAt, mode, plugin = fixture }) => {
   rmSync(summaryFile, { force: true })
-  const { status, stderr, stdout } = spawnSync(process.execPath, [runner, '--plugin', plugin, '--adapter', 'sqlite', '--mode', mode], {
+  const { status, stderr, stdout } = spawnSync(process.execPath, [runner, '--plugin', plugin, '--adapter', adapter, '--mode', mode], {
     encoding: 'utf8',
     env: { ...process.env, FIXTURE_BREAK: breakAt ?? '', GITHUB_ACTIONS: '', GITHUB_STEP_SUMMARY: summaryFile },
   })
   return { output: `${stdout}\n${stderr}`, status, summary: existsSync(summaryFile) ? readFileSync(summaryFile, 'utf8') : '' }
 }
 
-const expectFailure = ({ breakAt, mode, phase, reason }) => {
-  const { output, status, summary } = run({ breakAt, mode })
+const expectFailure = ({ adapter, breakAt, mode, phase, plugin, reason }) => {
+  const { output, status, summary } = run({ adapter, breakAt, mode, plugin })
   assert.ok(summary.includes(`failed in phase \`${phase}\``), `FIXTURE_BREAK=${breakAt} in ${mode} mode: the job summary does not name the phase ${phase}:\n${summary}`)
   assert.equal(status, 1, `FIXTURE_BREAK=${breakAt} in ${mode} mode did not fail:\n${output}`)
   assert.ok(output.includes(`UPGRADE TEST FAILED in phase "${phase}"`), `FIXTURE_BREAK=${breakAt} in ${mode} mode did not name the phase ${phase}:\n${output}`)
@@ -50,6 +50,26 @@ expectFailure({ breakAt: 'steps', mode: 'push', phase: 'upgrade-steps', reason: 
 // that pushes the schema.
 expectFailure({ breakAt: 'schema', mode: 'migrations', phase: 'upgrade-schema', reason: /payload migrate with the build failed/ })
 expectFailure({ breakAt: 'schema', mode: 'push', phase: 'upgrade-schema', reason: /Starting Payload failed/ })
+
+// A rename on Postgres without an answer in "promptAnswers": Drizzle's question whether the
+// enum is created or renamed has to fail the run with what to add, in both modes. Needs
+// Docker for the Postgres server, or DATABASE_URI.
+{
+  const copy = path.join(scratch, 'no-answers')
+  cpSync(path.dirname(fixture), copy, { recursive: true })
+  const configFile = path.join(copy, 'plugin', 'upgrade-test', 'config.json')
+  writeFileSync(configFile, JSON.stringify({ ...JSON.parse(readFileSync(configFile, 'utf8')), promptAnswers: [] }))
+  for (const mode of ['migrations', 'push']) {
+    expectFailure({
+      adapter: 'postgres',
+      breakAt: 'no-answer',
+      mode,
+      phase: 'upgrade-schema',
+      plugin: path.join(copy, 'plugin'),
+      reason: /Drizzle asks whether the enum enum_notes_note_priority is created or renamed[^\n]*Add the answer a host gives to "promptAnswers"/,
+    })
+  }
+}
 
 // A seed that says the old version cannot be upgraded from.
 {

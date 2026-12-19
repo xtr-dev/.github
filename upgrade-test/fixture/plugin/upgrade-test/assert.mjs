@@ -22,6 +22,7 @@ export default async ({ adapter, migration, mode, payload, run, state, steps }) 
   const notes = await seededNotes(payload, state.titles)
   assert.deepEqual(notes.map((note) => note.slug).sort(), ['a-third-with-punctuation', 'first-note', 'second-note'])
   assert.ok(notes.every((note) => note.body.startsWith('Body of ')))
+  assert.ok(notes.every((note) => note.priority === 'high'), 'the upgrade lost the priority of a note (on Postgres: the enum was dropped and created instead of renamed)')
 
   if (run === 1) {
     if (mode === 'migrations') {
@@ -29,6 +30,11 @@ export default async ({ adapter, migration, mode, payload, run, state, steps }) 
       assert.match(migration.up, /note_tags/)
       assert.match(migration.up, /slug/)
       assert.doesNotMatch(migration.up, /CREATE TABLE[^;]*users/)
+      if (adapter === 'postgres') {
+        // The answer in config.json, and its reverse for the down function.
+        assert.match(migration.up, /ALTER TYPE "public"."enum_notes_priority" RENAME TO "enum_notes_note_priority"/)
+        assert.match(migration.down, /ALTER TYPE "public"."enum_notes_note_priority" RENAME TO "enum_notes_priority"/)
+      }
       assert.match(steps.output, /Gave 3 note\(s\) a slug/)
     } else {
       assert.deepEqual(steps.results, [{ id: 'backfill-slugs', count: 3 }])

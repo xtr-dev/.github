@@ -52,11 +52,11 @@ jobs:
       runner-ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
   # What the runner has to say when an upgrade does not work, and when there is nothing to
-  # upgrade from.
+  # upgrade from. The runs on Postgres start a container with the Docker of the runner.
   outcomes:
     name: Failure and skip messages
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
