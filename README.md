@@ -43,3 +43,5 @@ The workflow needs no secrets and only reads the repository. `upgrade-test/fixtu
 Actions → Release → Run workflow. Optional inputs: `dry-run` (preview only), `release-as` (force a version), `preid` (pre-release, published under the `next` dist-tag).
 
 Version bumps: `feat` → minor, `fix`/`perf`/`refactor`/`revert`/`security`/`deps` → patch, breaking (`!` or `BREAKING CHANGE:`) → major (minor while on 0.x). `docs`, `test`, `ci`, `chore` and the rest are listed in the changelog but do not cause a release on their own.
+
+A "## Unreleased" heading in `UPGRADING.md` is renamed to the released version in the release commit. While that section has any content, the workflow refuses a patch release, in dry runs too, because hosts must act on upgrade steps and do not expect them in a patch. The error names the next minor version. Rerun with `release-as` set to it, or mark the change breaking with `fix!:`. A `release-as` input skips the check. A pre-release is judged by its base version, so `1.2.4-beta.0` after `1.2.3` is refused.
