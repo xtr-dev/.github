@@ -138,7 +138,28 @@ export const normalizeConfig = (raw) => {
   if (typeof hostDependencies !== 'object' || Array.isArray(hostDependencies)) {
     throw new Error('"hostDependencies" must be an object of package names and versions')
   }
-  return { adapters, forbidTableRebuild: config.forbidTableRebuild === true, from, hostDependencies }
+  return { adapters, forbidTableRebuild: config.forbidTableRebuild === true, from, hostDependencies, promptAnswers: normalizePromptAnswers(config.promptAnswers) }
+}
+
+/**
+ * Checks the `promptAnswers` of a config: the answers to Drizzle's question whether a name
+ * in the new schema is created or renamed. Each is `{ name, renamedFrom }` or
+ * `{ name, created: true }`, with an optional `table` for a column.
+ */
+export const normalizePromptAnswers = (raw) => {
+  const answers = raw ?? []
+  if (!Array.isArray(answers)) {
+    throw new Error('"promptAnswers" must be a list, for example [{ "name": "enum_notes_note_priority", "renamedFrom": "enum_notes_priority" }]')
+  }
+  return answers.map((answer) => {
+    const { created, name, renamedFrom, table } = answer ?? {}
+    const nameOk = typeof name === 'string' && name !== ''
+    const oneChoice = (typeof renamedFrom === 'string' && renamedFrom !== '') !== (created === true)
+    if (!nameOk || !oneChoice || (table !== undefined && typeof table !== 'string')) {
+      throw new Error(`Every entry of "promptAnswers" needs a "name" and either "renamedFrom" or "created": true (got ${JSON.stringify(answer)})`)
+    }
+    return { created: created === true, name, renamedFrom: renamedFrom ?? null, table: table ?? null }
+  })
 }
 
 /** The adapter and mode combinations a plugin is tested in, as a GitHub Actions matrix. */
@@ -190,6 +211,76 @@ export const upgradeMigrationProblems = ({ forbidTableRebuild, initialUp, upgrad
   return problems
 }
 
+/** Removes the escape sequences for colours and cursor movement from terminal output. */
+export const stripAnsi = (text) => text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/\x1b[@-_]/g, '')
+
+/**
+ * The last question in `text` (output without escape sequences) in which Drizzle asks
+ * whether a name of the new schema is created or renamed, or null. Drizzle asks it for
+ * enums, tables, columns, schemas and other entities, both when `payload migrate:create`
+ * compares the schema with the last migration and when a schema push compares it with the
+ * database. It lists the choices one per line, the first one selected:
+ *
+ *   Is enum_notes_note_priority enum created or renamed from another enum?
+ *   ❯ + enum_notes_note_priority                     create enum
+ *     ~ enum_notes_priority › enum_notes_note_priority rename enum
+ *
+ * `key` tells one question from another: Drizzle prints a question again each time the
+ * selection moves.
+ */
+export const lastRenameQuestion = (text) => {
+  const questions = [...text.matchAll(/Is (\S+) (?:column in (\S+) table|(\w+)) created or renamed from another \w+\?\n/g)]
+  const last = questions.at(-1)
+  if (!last) {
+    return null
+  }
+  const [, name, table = null, entityType = 'column'] = last
+  const choices = []
+  for (const line of text.slice(last.index + last[0].length).split('\n')) {
+    const choice = line.match(/^(?:❯ | {2})([+~]) (\S+)(?: › (\S+))?\s+(?:create|rename) \w+/)
+    if (!choice) {
+      break
+    }
+    choices.push(choice[1] === '+' ? { created: true, name: choice[2] } : { from: choice[2], to: choice[3] })
+  }
+  return { choices, entityType, key: `${entityType} ${table ?? ''} ${name}`, name, table }
+}
+
+/** A choice of a question as Drizzle shows it. */
+const describeChoice = (choice) => (choice.created ? `create ${choice.name}` : `rename ${choice.from} › ${choice.to}`)
+
+/**
+ * Which choice of a Drizzle question to select, from the plugin's `promptAnswers`: `{ index }`
+ * (0 is the first choice), or `{ error }` when no answer fits.
+ *
+ * An answer `{ name, renamedFrom }` also answers the reverse question. `payload
+ * migrate:create` compares the schemas a second time for the `down` function of the
+ * migration, and then asks whether `renamedFrom` is created or renamed from `name`.
+ */
+export const chooseAnswer = (question, answers) => {
+  const fits = (answer) => answer.table === null || answer.table === question.table
+  const direct = answers.find((answer) => answer.name === question.name && fits(answer))
+  const reverse = answers.find((answer) => answer.renamedFrom === question.name && fits(answer))
+  let index = -1
+  if (direct?.created) {
+    index = question.choices.findIndex((choice) => choice.created)
+  } else if (direct) {
+    index = question.choices.findIndex((choice) => choice.from === direct.renamedFrom && choice.to === question.name)
+  } else if (reverse) {
+    index = question.choices.findIndex((choice) => choice.from === reverse.name && choice.to === question.name)
+  }
+  if (index !== -1) {
+    return { index }
+  }
+  const asked = `Drizzle asks whether the ${question.entityType} ${question.name}${question.table ? ` of the table ${question.table}` : ''} is created or renamed. The choices are: ${question.choices.map(describeChoice).join('; ')}.`
+  if (direct || reverse) {
+    return { error: `${asked} None of them is the answer in "promptAnswers" of upgrade-test/config.json: ${JSON.stringify(direct ?? reverse)}.` }
+  }
+  return {
+    error: `${asked} The test cannot answer it. Add the answer a host gives to "promptAnswers" in upgrade-test/config.json, for example {"name": "${question.name}", "renamedFrom": "<old name>"} or {"name": "${question.name}", "created": true}.`,
+  }
+}
+
 /** Whether the output of `payload migrate` shows that it ran a migration. */
 export const ranAMigration = (output) => /Migrating: /.test(output)
 
@@ -224,40 +315,108 @@ const log = (line) => process.stdout.write(`${line}\n`)
 
 /**
  * Runs a command and returns its exit code and what it printed, which is also passed on to
- * this process as it comes. Standard input is closed: `payload migrate:create` asks a
- * question when it finds nothing to do, Drizzle asks one before a push that loses data, and
- * a test must never wait for an answer. A command that is still running after the time limit
- * is stopped and counts as failed.
+ * this process as it comes. A command that is still running after the time limit is stopped
+ * and counts as failed.
+ *
+ * Standard input is closed: `payload migrate:create` asks a question when it finds nothing
+ * to do, Drizzle asks one before a push that loses data, and a test must never wait for an
+ * answer.
+ *
+ * With `answer`, standard input is a pipe instead, for the schema upgrade of a plugin that
+ * renames something. When Drizzle asks whether a name is created or renamed, `answer` gets
+ * the question (see `lastRenameQuestion`) and returns `{ index }` of the choice to select,
+ * or `{ error }`. The choice is selected the way a person does it, with the down arrow key
+ * and Enter. With an error, the command is stopped and `unanswered` holds the error. Any
+ * other question closes standard input, which is the same as no answer.
  */
-const execute = (command, args, { cwd, env = {}, quiet = false, timeoutMs = 10 * 60 * 1000 }) =>
+const execute = (command, args, { answer = null, cwd, env = {}, quiet = false, timeoutMs = 10 * 60 * 1000 }) =>
   new Promise((resolve) => {
-    const child = spawn(command, args, { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(command, args, { cwd, env: { ...process.env, ...env }, stdio: [answer ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
     let output = ''
+    // For `answer`: the output without escape sequences, the questions answered so far, and
+    // the error of a question that has no answer.
+    let plain = ''
+    const answered = new Set()
+    let unanswered = null
+    let settle = null
+    const type = (keys) => {
+      if (keys.length === 0 || child.stdin.destroyed) {
+        return
+      }
+      child.stdin.write(keys[0])
+      // One key per write: the keypress reader of Node.js parses an escape sequence that
+      // comes in one piece, and a pause lets Drizzle draw the moved selection.
+      setTimeout(() => type(keys.slice(1)), 100)
+    }
+    const respond = () => {
+      const question = lastRenameQuestion(plain)
+      if (question && !answered.has(question.key)) {
+        answered.add(question.key)
+        const choice = answer(question)
+        if (choice.error) {
+          unanswered = choice.error
+          child.kill('SIGKILL')
+          return
+        }
+        log(`\n[upgrade test] Answered: ${describeChoice(question.choices[choice.index])}`)
+        type([...Array(choice.index).fill('\x1b[B'), '\r'])
+        return
+      }
+      // A question of Payload itself (the `prompts` package marks it with "?"), such as
+      // whether to write an empty migration or to accept a push that loses data.
+      if (/^\? .+›/m.test(plain)) {
+        child.stdin.end()
+      }
+    }
     const collect = (chunk) => {
       output += chunk
       if (!quiet) {
         process.stdout.write(chunk)
       }
+      if (answer) {
+        plain += stripAnsi(String(chunk))
+        // A question and its choices can come in more than one chunk. Drizzle waits for
+        // the answer, so the output is read once it has been quiet for a moment.
+        clearTimeout(settle)
+        settle = setTimeout(respond, 300)
+      }
     }
     child.stdout.on('data', collect)
     child.stderr.on('data', collect)
+    child.stdin?.on('error', () => {})
     const timer = setTimeout(() => {
       output += `\nStopped after ${timeoutMs / 1000} seconds without finishing.\n`
       child.kill('SIGKILL')
     }, timeoutMs)
     child.on('error', (error) => {
       clearTimeout(timer)
-      resolve({ code: 1, output: `${output}\n${error.message}` })
+      clearTimeout(settle)
+      resolve({ code: 1, output: `${output}\n${error.message}`, unanswered })
     })
     child.on('close', (code) => {
       clearTimeout(timer)
-      resolve({ code: code ?? 1, output })
+      clearTimeout(settle)
+      resolve({ code: code ?? 1, output, unanswered })
     })
   })
 
+/**
+ * The error for a command that stopped at a question of Drizzle that nobody answered. Used
+ * outside the schema upgrade, where the runner answers no question.
+ */
+const unansweredQuestionIn = (output) => {
+  const question = lastRenameQuestion(stripAnsi(output))
+  return question
+    ? `Drizzle asked whether the ${question.entityType} ${question.name} is created or renamed, outside the schema upgrade, where the test answers no question`
+    : null
+}
+
 /** Runs a command that has to succeed; its output is the error's detail when it does not. */
 const mustRun = async (what, command, args, options) => {
-  const { code, output } = await execute(command, args, options)
+  const { code, output, unanswered } = await execute(command, args, options)
+  if (unanswered) {
+    throw Object.assign(new Error(unanswered), { output })
+  }
   if (code !== 0) {
     const error = new Error(`${what} failed (exit code ${code})`)
     error.output = output
@@ -642,13 +801,23 @@ const upgradeFrom = async ({ adapter, buildTarball, config, from, hostDirectory,
     )
   }
 
+  /**
+   * Answers Drizzle's questions whether a name is created or renamed, from the plugin's
+   * `promptAnswers`. Given to the commands of the schema upgrade only: the old version has
+   * nothing to rename, and the second run must find nothing to ask about.
+   */
+  const answerFromConfig = (question) => chooseAnswer(question, config.promptAnswers)
+
   /** Calls one function of the plugin's scripts inside the host. */
-  const hook = async (name) => {
+  const hook = async (name, { answer = null } = {}) => {
     writeContext()
     const resultFile = path.join(hostDirectory, 'upgrade-test-result.json')
     rmSync(resultFile, { force: true })
     const what = name === 'start' ? 'Starting Payload' : `The plugin's ${name} script`
-    const output = await mustRun(what, 'node', ['hook.mjs', name], { cwd: hostDirectory, env: environment })
+    const { code, output, unanswered } = await execute('node', ['hook.mjs', name], { answer, cwd: hostDirectory, env: environment })
+    if (unanswered || code !== 0) {
+      throw Object.assign(new Error(unanswered ?? unansweredQuestionIn(output) ?? `${what} failed (exit code ${code})`), { output })
+    }
     // Payload ends the process with exit code 0 when a question it asks gets no answer,
     // which is what happens to a schema push that would lose data.
     if (!existsSync(resultFile)) {
@@ -661,9 +830,9 @@ const upgradeFrom = async ({ adapter, buildTarball, config, from, hostDirectory,
     return { ...result, output }
   }
   /** Runs a command of the Payload CLI in the host and returns its exit code and output. */
-  const payloadCli = (args) => {
+  const payloadCli = (args, { answer = null } = {}) => {
     writeContext()
-    return execute('node', [path.join('node_modules', 'payload', 'bin.js'), ...args], { cwd: hostDirectory, env: environment })
+    return execute('node', [path.join('node_modules', 'payload', 'bin.js'), ...args], { answer, cwd: hostDirectory, env: environment })
   }
   const mustMigrate = async (what) => {
     const { code, output } = await payloadCli(['migrate'])
@@ -681,8 +850,11 @@ const upgradeFrom = async ({ adapter, buildTarball, config, from, hostDirectory,
    * Runs `payload migrate:create`. Returns the file it wrote, or null when it found no
    * schema changes (then it asks whether to write an empty file, gets no answer and exits).
    */
-  const createMigration = async (name, extraArguments = []) => {
-    const { code, output } = await payloadCli(['migrate:create', name, ...extraArguments])
+  const createMigration = async (name, extraArguments = [], { answer = null } = {}) => {
+    const { code, output, unanswered } = await payloadCli(['migrate:create', name, ...extraArguments], { answer })
+    if (unanswered) {
+      throw Object.assign(new Error(unanswered), { output })
+    }
     const file = migrationFile(name)
     if (file) {
       return file
@@ -690,7 +862,7 @@ const upgradeFrom = async ({ adapter, buildTarball, config, from, hostDirectory,
     if (foundNoSchemaChanges(output)) {
       return null
     }
-    throw Object.assign(new Error(`payload migrate:create ${name} wrote no migration (exit code ${code})`), { output })
+    throw Object.assign(new Error(unansweredQuestionIn(output) ?? `payload migrate:create ${name} wrote no migration (exit code ${code})`), { output })
   }
 
   try {
@@ -755,7 +927,7 @@ const upgradeFrom = async ({ adapter, buildTarball, config, from, hostDirectory,
      * accepted here, and said in the result; any other failure is not.
      */
     const startWithTheBuild = async () => {
-      await hook('start')
+      await hook('start', { answer: answerFromConfig })
       if (adapter !== 'sqlite') {
         return
       }
@@ -776,7 +948,7 @@ const upgradeFrom = async ({ adapter, buildTarball, config, from, hostDirectory,
     let stepsRanWithSchema = false
     let stepsMigration = null
     if (usesMigrations) {
-      const upgrade = await createMigration('upgrade')
+      const upgrade = await createMigration('upgrade', [], { answer: answerFromConfig })
       if (upgrade) {
         const source = readFileSync(upgrade, 'utf8')
         extra.migration = { down: source.slice(source.indexOf('export async function down')), name: path.basename(upgrade), up: upOf(source) }

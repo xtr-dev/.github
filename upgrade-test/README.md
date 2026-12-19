@@ -55,13 +55,15 @@ A folder `upgrade-test/` in the plugin repository. The runner copies it into the
   "adapters": ["sqlite", "postgres", "mongodb"],
   "from": ["latest", { "version": "0.16.0", "scenario": "one-call" }],
   "hostDependencies": { "@payloadcms/richtext-lexical": "$payload" },
-  "forbidTableRebuild": true
+  "forbidTableRebuild": true,
+  "promptAnswers": [{ "name": "enum_products_product_status", "renamedFrom": "enum_products_status" }]
 }
 ```
 
 - `adapters`: the adapters the plugin supports. Default `["sqlite"]`.
 - `from`: the versions to upgrade from. Default `["latest"]`, the `latest` dist-tag on npm. Add a version number when a seed needs data that only that version could write. An entry can be an object with a `scenario`, a label the scripts read, to upgrade from one version in two ways.
 - `hostDependencies`: packages the host needs besides Payload, the adapter and the plugin. `"$payload"` stands for the Payload version of the host. The `@payloadcms/*` packages that the plugin requires as peers are added at that version without being listed.
+- `promptAnswers`: the answers to the question of Drizzle whether a name is created or renamed. See [Renames on Postgres](#renames-on-postgres).
 - `forbidTableRebuild`: fail when the upgrade migration rebuilds a table on SQLite (`__new_<table>`). A rebuild fails when the same release also adds columns to that table.
 
 ### `host-config.mjs`
@@ -159,6 +161,34 @@ The host application is installed without install scripts (`pnpm install --ignor
 Copy `callers/upgrade-test.yml` into the plugin's `.github/workflows/`. It calls `plugin-upgrade-test.yml`, which reads `config.json` and starts one job per adapter and mode, with a Postgres service or a MongoDB replica set where needed. A failed job names the phase in its summary.
 
 Inputs: `working-directory`, `node-version`, `pnpm-version`, `payload-version`, `install`, `build` and `runner-ref`.
+
+## Renames on Postgres
+
+When a release gives an enum, a table or a column a new name, Drizzle cannot tell a rename from a new name. On Postgres, `payload migrate:create` and the schema push at the start of Payload then ask, for example:
+
+```
+Is enum_products_product_status enum created or renamed from another enum?
+❯ + enum_products_product_status                        create enum
+  ~ enum_products_status › enum_products_product_status rename enum
+```
+
+A host answers it in a terminal. The test has no terminal, so the plugin lists the answer that its `UPGRADING.md` tells hosts to give:
+
+```json
+"promptAnswers": [
+  { "name": "enum_products_product_status", "renamedFrom": "enum_products_status" }
+]
+```
+
+- `name` is the name in the question. `renamedFrom` selects the rename from that name. `"created": true` selects the first choice, a new name.
+- `table` is optional. It limits an answer for a column to the column of that table.
+- An answer with `renamedFrom` also answers the reverse question. `migrate:create` asks it while it writes the `down` function of the migration: whether `enum_products_status` is created or renamed from `enum_products_product_status`.
+
+The runner answers in the phase `upgrade-schema` only. It reads the question from the output of the command and selects the choice with the arrow keys and Enter, as a person does. The output shows each answer as `[upgrade test] Answered: ...`. A question without an answer, or with an answer that is not one of the choices, fails the run with the question and the choices. A question in any other phase fails the run as well, because the second run must find nothing to rename.
+
+Check the result in `assert.mjs`. `migration.up` holds the rename, for example `ALTER TYPE "public"."enum_products_status" RENAME TO "enum_products_product_status"`, and the data in the renamed enum is still there.
+
+The answer goes to the question and not to the database. A SQL statement that renames the enum before `migrate:create` would not avoid the question: `migrate:create` compares the schema with the snapshot of the last migration file, not with the database.
 
 ## When there is nothing to upgrade from
 

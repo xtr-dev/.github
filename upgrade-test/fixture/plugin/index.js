@@ -1,6 +1,7 @@
 // Version 1.1 of the fixture plugin, the "checkout" of the runner's self-test. Against
 // version 1 (../v1) it has what an upgrade test has to cover: new columns in an existing
-// table, a new table, and an upgrade step for the documents the old version stored.
+// table, a new table, a renamed enum on Postgres, and an upgrade step for the documents the
+// old version stored.
 
 const slugOf = (title) =>
   String(title)
@@ -34,6 +35,9 @@ export const notesPlugin = () => (config) => ({
         // that the notes of version 1 do not allow, to see a failed migration reported.
         { name: 'title', type: 'text', required: true, unique: process.env.FIXTURE_BREAK === 'schema' },
         { name: 'body', type: 'textarea' },
+        // Its Postgres enum is enum_notes_priority in version 1. The new name is a rename,
+        // which Drizzle asks about; upgrade-test/config.json gives the answer.
+        { name: 'priority', type: 'select', enumName: 'enum_notes_note_priority', options: ['low', 'high'] },
         { name: 'slug', type: 'text', index: true },
         { name: 'pinned', type: 'checkbox', defaultValue: false },
         { name: 'tags', type: 'relationship', hasMany: true, relationTo: 'note-tags' },

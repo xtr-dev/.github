@@ -12,7 +12,7 @@ export default async ({ payload, skip, state }) => {
     await payload.create({ collection: 'notes', data: { title: titles[0] } })
   }
   for (const title of titles) {
-    const note = await payload.create({ collection: 'notes', data: { body: `Body of ${title}`, title } })
+    const note = await payload.create({ collection: 'notes', data: { body: `Body of ${title}`, priority: 'high', title } })
     assert.equal(note.slug, undefined, 'version 1 stored a slug, so the seed is not data of the old version')
   }
   state.titles = titles
